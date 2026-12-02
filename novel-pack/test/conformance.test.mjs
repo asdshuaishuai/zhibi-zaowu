@@ -21,6 +21,7 @@ import {
   ghostwriteChapters,
 } from '../src/write-policy.ts'
 import { recall, infer } from '../src/memory.ts'
+import { clueChapterIssues } from '../src/clue-consistency.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
@@ -143,4 +144,20 @@ test('记忆推断与共享夹具一致', (t) => {
     assert.deepEqual(inf.stale, c.expectStale, `陈旧待复核（${c.why ?? ''}）`)
   }
   t.diagnostic(`覆盖 ${cases.memoryInfer.length} 个推断组合`)
+})
+
+test('伏笔章号自洽与共享夹具一致', (t) => {
+  for (const c of cases.clueConsistency) {
+    const issues = clueChapterIssues(c.clues)
+    // 夹具给的是"问题里必须出现的关键词"（空 = 必须放行）：
+    // 两端文案措辞可以不同，但检出的矛盾种类必须一致。
+    assert.equal(issues.length, c.expectIssues.length, `检出数（${c.why ?? ''}）：${JSON.stringify(issues)}`)
+    for (const kw of c.expectIssues) {
+      assert.ok(
+        issues.some((i) => i.includes(kw)),
+        `缺少「${kw}」类问题（${c.why ?? ''}）：${JSON.stringify(issues)}`,
+      )
+    }
+  }
+  t.diagnostic(`覆盖 ${cases.clueConsistency.length} 个章号自洽组合`)
 })

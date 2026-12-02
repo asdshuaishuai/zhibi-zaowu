@@ -46,6 +46,9 @@ pub enum ViewEvent {
     LedgerUpdate(crate::store::Ledger, String, serde_json::Value),
     /// 台账删一条（种类, id）
     LedgerRemove(crate::store::Ledger, String),
+    /// 伏笔埋设章 +1（作者亲笔）。不走通用 patch：只动 plantedChapter，
+    /// lastActionChapter 不回填——回填会清零静默计数，把"该收了"的提醒抹掉。
+    ClueNudge(String),
 }
 
 impl EventEmitter<PanelEvent> for CanonPanel {}
@@ -328,6 +331,75 @@ fn manage_row<C: EventEmitter<ViewEvent> + 'static>(
             .child(SharedString::from(meta)),
     )
     .into_any_element()
+}
+
+/// 伏笔页的逐条管理行：与通用 manage_row 同形，但「埋N →」走 ClueNudge——
+/// 只推埋设章，lastActionChapter 不回填（通用 patch 做不到这件事，
+/// 而回填会把静默计数清零，等于用改期抹掉"该收了"的提醒）。
+fn clue_manage_row(
+    cx: &mut Context<CluesPanel>,
+    id: &str,
+    title: &str,
+    meta: String,
+    planted: u64,
+) -> gpui_kit::AnyElement {
+    let id_owned = id.to_string();
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::GAP_SM)
+        .py(px(1.))
+        .child(
+            div()
+                .w(px(52.))
+                .flex_shrink_0()
+                .font_family(theme::FAMILY_MONO)
+                .text_size(theme::FONT_MICRO)
+                .text_color(theme::ACCENT())
+                .child(SharedString::from(id.to_string())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::FONT_MICRO)
+                .text_color(theme::DIM())
+                .text_ellipsis()
+                .child(SharedString::from(title.to_string())),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("bump-clues.json-{id}")))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(theme::FONT_MICRO)
+                .text_color(theme::FAINT())
+                .child(SharedString::from(format!("埋{planted} →")))
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    cx.emit(ViewEvent::ClueNudge(id_owned.clone()));
+                })),
+        )
+        .child({
+            let id_owned = id.to_string();
+            div()
+                .id(SharedString::from(format!("del-clues.json-{id}")))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_size(theme::FONT_MICRO)
+                .text_color(theme::FAINT())
+                .child("×")
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    cx.emit(ViewEvent::LedgerRemove(crate::store::Ledger::Clues, id_owned.clone()));
+                }))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(theme::FONT_MICRO)
+                .text_color(theme::FAINT())
+                .child(SharedString::from(meta)),
+        )
+        .into_any_element()
 }
 
 /// 只读速览的一行（标签 + 灰字内容）；内容为空时整行不画，不留空标签。
@@ -1417,18 +1489,7 @@ impl Render for CluesPanel {
                         let planted = c.get("plantedChapter").and_then(|v| v.as_u64()).unwrap_or(0);
                         let resolved = c.get("resolvedChapter").and_then(|v| v.as_u64()).unwrap_or(0);
                         let meta = if resolved > 0 { format!("收于 {resolved}") } else { String::new() };
-                        lines = lines.child(manage_row(
-                            cx,
-                            crate::store::Ledger::Clues,
-                            &id,
-                            &title,
-                            meta,
-                            // 就地微调：埋设章 +1（改章节是最常做的动作）
-                            Some((
-                                format!("埋{planted} →"),
-                                serde_json::json!({ "plantedChapter": planted + 1 }),
-                            )),
-                        ));
+                        lines = lines.child(clue_manage_row(cx, &id, &title, meta, planted));
                     }
                     d.child(sec_title("逐条管理"))
                         .child(
@@ -5075,8 +5136,8 @@ impl ChaptersPanel {
         // 3. 当前章（写稿目标章）
         let cur = self.current.max(1);
 
-        // 4. 今日字数
-        let today = handle.daily_words().last().map(|(_, w)| *w).unwrap_or(0);
+        // 4. 今日字数（只认今天的键；封笔多日后不能把旧记录显示成"今日"）
+        let today = handle.today_words();
 
         // 5. 静默伏笔（≥8 章没养的）
         let clues = handle.clues_full();
@@ -5167,23 +5228,20 @@ impl ChaptersPanel {
         }
         // 有档案却一条事实都没有的人：比"很久没更新"严重——账本里根本没他。
         // 旧逻辑只遍历 last_fact（有记录的人），这些人在范围之外，一个都不会被报。
+        // 判据抽在 store::blank_roster_names：两边都过别名归一，
+        // 账本记的是别名（"砚哥"）时不能把本人误报成空白。
         let roster = crate::characters::Roster::new(&handle.root).all();
-        let blank: Vec<&str> = roster
-            .iter()
-            .map(|c| c.name.as_str())
-            .filter(|n| !n.is_empty() && !last_fact.contains_key(*n))
-            .collect();
+        let roster_names: Vec<String> = roster.iter().map(|c| c.name.clone()).collect();
+        let blank = crate::store::blank_roster_names(&roster_names, &facts, &aliases, written_max);
         if !blank.is_empty() {
-            let mut names = blank.clone();
-            names.sort_unstable();
             checkup.push((
-                if names.len() == 1 {
-                    format!("{} 有档案但记忆账本里一条事实都没有", names[0])
+                if blank.len() == 1 {
+                    format!("{} 有档案但记忆账本里一条事实都没有", blank[0])
                 } else {
                     format!(
                         "{} 人有档案但记忆账本空白（如 {}）——写他们时 AI 无前情可依",
-                        names.len(),
-                        names[0]
+                        blank.len(),
+                        blank[0]
                     )
                 },
                 Tone::Amber,
@@ -5212,14 +5270,10 @@ impl ChaptersPanel {
         checkup.sort_by_key(|(_, t)| rank(*t));
         checkup.truncate(3);
 
-        // — B4 前瞻：按日均字数推算完本日 —
-        let daily = handle.daily_words();
-        let recent_avg = if daily.is_empty() {
-            0
-        } else {
-            let recent = daily.iter().rev().take(14).map(|(_, w)| *w).sum::<usize>();
-            recent / daily.len().min(14)
-        };
+        // — B4 前瞻：按近 14 个自然日的日均字数推算完本日 —
+        // 分母固定 14，没写的日子按 0 计（store::recent_daily_avg）。
+        // 旧口径拿"记录条数"当分母：歇笔一个月再写三天，日均虚高数倍。
+        let recent_avg = handle.recent_daily_avg();
         let target_chapters = handle.project_meta().target_chapters;
         let word_target = handle.project_word_target() as u64;
         let total_target = target_chapters as u64 * word_target;
@@ -5246,6 +5300,8 @@ impl ChaptersPanel {
         ));
 
         // — 预测推到 —
+        // 副行与主值同一口径：都相对固化边界。手标边界（confirmedThrough）
+        // 可能高于最大成稿章，拿 written_max 当分母会算出负数再下溢成天文数字。
         let forecast_label = if forecast_horizon > boundary {
             format!("第 {forecast_horizon} 章")
         } else {
@@ -5255,7 +5311,7 @@ impl ChaptersPanel {
             "预测到",
             forecast_label,
             if forecast_horizon > boundary {
-                format!("领先正文 {} 章", forecast_horizon - written_max)
+                format!("领先固化边界 {} 章", forecast_horizon - boundary)
             } else {
                 "在预言书推一条".to_string()
             },
@@ -5474,12 +5530,7 @@ impl Render for ChaptersPanel {
         } else {
             0
         };
-        let today = self
-            .handle
-            .daily_words()
-            .last()
-            .map(|(_, w)| *w)
-            .unwrap_or(0);
+        let today = self.handle.today_words();
 
         let mut cards: Vec<gpui_kit::AnyElement> = Vec::new();
         for info in &chapters {

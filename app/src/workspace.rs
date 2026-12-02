@@ -939,7 +939,7 @@ impl Workspace {
                 }
                 // 设定页暂不做台账增删（设定是 Markdown 文件，不是 JSON 台账），
                 // 但事件类型是共享的，这里显式忽略而不是漏处理。
-                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) => {}
+                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) | ViewEvent::ClueNudge(..) => {}
             },
         )
         .detach();
@@ -955,7 +955,7 @@ impl Workspace {
                     this.delegate(agent, key, target.clone(), cx);
                 }
                 // 作者亲笔的台账增删改统一走 on_ledger_event（store 的 CRUD 自带日志与撤销）。
-                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) => {
+                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) | ViewEvent::ClueNudge(..) => {
                     this.on_ledger_event(ev, cx);
                 }
             },
@@ -973,7 +973,7 @@ impl Workspace {
                     this.delegate(agent, key, target.clone(), cx);
                 }
                 // 作者亲笔的台账增删改统一走 on_ledger_event（store 的 CRUD 自带日志与撤销）。
-                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) => {
+                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) | ViewEvent::ClueNudge(..) => {
                     this.on_ledger_event(ev, cx);
                 }
             },
@@ -991,7 +991,7 @@ impl Workspace {
                 ViewEvent::Delegate { agent, key, target } => {
                     this.delegate(agent, key, target.clone(), cx);
                 }
-                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) => {
+                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) | ViewEvent::ClueNudge(..) => {
                     this.on_ledger_event(ev, cx);
                 }
             },
@@ -1043,7 +1043,7 @@ impl Workspace {
                     this.delegate(agent, key, target.clone(), cx);
                 }
                 // 作者亲笔的台账增删改统一走 on_ledger_event（store 的 CRUD 自带日志与撤销）。
-                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) => {
+                ViewEvent::LedgerAdd(..) | ViewEvent::LedgerUpdate(..) | ViewEvent::LedgerRemove(..) | ViewEvent::ClueNudge(..) => {
                     this.on_ledger_event(ev, cx);
                 }
             },
@@ -2883,7 +2883,11 @@ impl Workspace {
                 .handle
                 .ledger_remove(*which, id, &format!("删除{}", which.label()))
                 .map(|()| format!("已删除{} {id}", which.label())),
-            // 调用方只会传这三种；其余是订阅点共用的宽分支，忽略。
+            ViewEvent::ClueNudge(id) => self
+                .handle
+                .nudge_clue_planted(id)
+                .map(|label| format!("伏笔「{label}」埋设章 +1（动作章不回填，静默照算）")),
+            // 调用方只会传这几种；其余是订阅点共用的宽分支，忽略。
             _ => return,
         };
         match result {

@@ -8,6 +8,7 @@
 伏笔有埋有收有静默、事件挂到具体章、记忆事实与正文对得上。
 这样打开应用看到的是"一本真书"，而不是测试数据。
 """
+import datetime
 import json
 import os
 import random
@@ -68,10 +69,12 @@ def main():
     written = 118  # 留两章空章，验证"未动笔"显示
 
     # project.json：目标 120 章 × 3000 字，带近 14 天写作记录
+    # 键格式与真实旧书一致：YYYY-MM-DD（record_daily_words/today_key 的口径）。
+    # 旧脚本用 20261102+i 造键——既不是应用的格式，月末还会造出 20261132 这种假日。
     daily = {}
-    base = 20261102
+    base = datetime.date(2026, 11, 2)
     for i in range(14):
-        daily[str(base + i)] = random.randint(800, 3400)
+        daily[(base + datetime.timedelta(days=i)).isoformat()] = random.randint(800, 3400)
     (ROOT / "project.json").write_text(
         json.dumps(
             {

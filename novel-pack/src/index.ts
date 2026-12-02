@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { NovelStore, safeFileName, type Proposal } from './store.ts'
 import { recall, inferWithRules, inferRulesFromMemoryJson } from './memory.ts'
 import { canWriteLedger, canWriteProse, currentMode, ghostwriteChapters } from './write-policy.ts'
+import { clueChapterIssues } from './clue-consistency.ts'
 
 export const name = 'zhibi-novel-pack'
 
@@ -1271,6 +1272,14 @@ function registerTools(ctx: Context, store: NovelStore, closed: boolean, hostApp
           }
           // 读旧内容只为日志前像：坏文件当空，避免因旧文件损坏而完全无法写
           const before = (await store.readText(file)) ?? ''
+          // 与 Rust schema.rs 的伏笔章号自洽契约对齐：读路径不校验（旧书照常
+          // 打开），写路径拦——收了还推进/先收后埋的账不能固化进台账。
+          if (file === 'clues.json') {
+            const issues = clueChapterIssues(parsed as any[])
+            if (issues.length > 0) {
+              throw new Error(`clues.json 章号不自洽，未写入：${issues.join('；')}`)
+            }
+          }
           await store.writeJSON(file, parsed)
           return `已直接写入 ${file}（${(parsed as unknown[]).length} 项）。${
             args.note ? `说明：${args.note}` : ''
@@ -1566,10 +1575,12 @@ async function applyPayload(store: NovelStore, p: Proposal): Promise<ApplyResult
         const id = String(c.id ?? nextClueId())
         const existingIdx = clues.findIndex((x: any) => x.id === id)
         if (existingIdx >= 0) {
-          // 同 id 合并：作者维护字段不覆盖；未知新字段（如 sourceRefs）只在缺失时透传
+          // 同 id 合并：作者维护字段不覆盖；未知新字段（如 sourceRefs）只在缺失时透传。
+          // status 是例外：状态是台账的生命周期，AI 盘点出「已兑现」必须能推进，
+          // 否则静默统计会把收了的伏笔一直算成在养（与 Rust 同口径）。
           const existing: any = clues[existingIdx]
           for (const [k, v] of Object.entries(c)) {
-            if (k !== 'id' && k !== 'status' && existing[k] === undefined) existing[k] = v
+            if (k !== 'id' && (k === 'status' || existing[k] === undefined)) existing[k] = v
           }
           applied += 1
         } else {
@@ -2150,10 +2161,25 @@ async function applyPayload(store: NovelStore, p: Proposal): Promise<ApplyResult
         // 补埋=补登记为已埋；改期只换章号，保留原状态。
         else if (k === '补埋') c.status = '埋下'
         if (targetChapter !== null) c.plantedChapter = targetChapter
+        // 动作发生章：显式字段 > detail 里的「第N章」> 最近成稿章（与 Rust 同口径）。
+        // 旧实现一律取最新成稿章——「回收 第54章兑现」在 118 章的书里会被记成
+        // 第 118 章的动作，静默/逾期统计从此失真。
+        const actionChapter = explicit ?? chapterFromDetail(detail) ?? latest
+        const plantedNow = Number(c.plantedChapter) > 0 ? Number(c.plantedChapter) : 0
+        if (k === '回收' || k === '已回收') {
+          // 回收必须落 resolvedChapter：只改 status 会留下「已兑现却没有收束章」
+          // 的账，章号自洽校验无从查起。收了就不该再推进：lastAction 夹回收束章。
+          const resolved = Math.max(actionChapter, plantedNow)
+          c.resolvedChapter = resolved
+          const last = Number(c.lastActionChapter) > 0 ? Number(c.lastActionChapter) : 0
+          c.lastActionChapter = Math.max(Math.min(last, resolved), plantedNow)
+        } else {
+          // 改期把埋点挪到动作章之后时，动作章跟着埋点走（先埋后动）
+          c.lastActionChapter = Math.max(actionChapter, plantedNow)
+        }
         // 「校正原文」= 修正台账里记的原文/说明：detail 即更正后的文本。
         if (k === '校正原文' && detail.trim() !== '') c.detail = detail
-        c.lastActionChapter = latest
-        c.actionLog = [...(Array.isArray(c.actionLog) ? c.actionLog : []), { at: latest, kind: k, detail, beforeDetail, ts: new Date().toISOString() }]
+        c.actionLog = [...(Array.isArray(c.actionLog) ? c.actionLog : []), { at: actionChapter, kind: k, detail, beforeDetail, ts: new Date().toISOString() }]
         applied += 1
       }
       if (!applied) return { applied: 0, message: `没有可应用的修复：${skipped.join('、')}` }

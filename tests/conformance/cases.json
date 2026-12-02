@@ -423,5 +423,42 @@
         "s3"
       ]
     }
+  ],
+  "clueConsistency": [
+    {
+      "why": "章号自洽的已兑现伏笔要放行",
+      "clues": [
+        { "id": "F01", "title": "半块虎符", "status": "已兑现", "plantedChapter": 43, "lastActionChapter": 54, "resolvedChapter": 54 }
+      ],
+      "expectIssues": []
+    },
+    {
+      "why": "未收束的没有 resolvedChapter，合法",
+      "clues": [
+        { "id": "F02", "title": "灯契", "status": "推进中", "plantedChapter": 50, "lastActionChapter": 65 }
+      ],
+      "expectIssues": []
+    },
+    {
+      "why": "先收后埋：resolvedChapter 早于 plantedChapter",
+      "clues": [
+        { "id": "F03", "title": "先收后埋", "status": "已兑现", "plantedChapter": 75, "lastActionChapter": 40, "resolvedChapter": 40 }
+      ],
+      "expectIssues": ["早于"]
+    },
+    {
+      "why": "收了还推进：lastActionChapter 晚于 resolvedChapter",
+      "clues": [
+        { "id": "F04", "title": "收了还推进", "status": "已兑现", "plantedChapter": 43, "lastActionChapter": 74, "resolvedChapter": 54 }
+      ],
+      "expectIssues": ["不该再推进"]
+    },
+    {
+      "why": "章号 0 表示未排章，不算矛盾",
+      "clues": [
+        { "id": "F05", "title": "未排章", "status": "待埋", "plantedChapter": 0, "lastActionChapter": 0, "resolvedChapter": 0 }
+      ],
+      "expectIssues": []
+    }
   ]
 }

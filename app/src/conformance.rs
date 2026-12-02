@@ -148,6 +148,37 @@ fn memory_recall_matches_the_shared_fixture() {
 }
 
 #[test]
+fn clue_consistency_matches_the_shared_fixture() {
+    let c = cases();
+    let arr = c["clueConsistency"].as_array().expect("缺 clueConsistency");
+    assert!(!arr.is_empty());
+    for item in arr {
+        let why = item["why"].as_str().unwrap_or("");
+        let raw = serde_json::to_string(&item["clues"]).unwrap();
+        let issues = crate::schema::validate_text("clues.json", &raw).err().unwrap_or_default();
+        let expect: Vec<String> = item["expectIssues"]
+            .as_array()
+            .expect("expectIssues")
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        // 夹具给的是"问题里必须出现的关键词"（空 = 必须放行）：
+        // 两端文案措辞可以不同，但检出的矛盾种类必须一致。
+        assert_eq!(
+            issues.len(),
+            expect.len(),
+            "伏笔章号自洽检出数与夹具不符（{why}）：{issues:?}"
+        );
+        for kw in &expect {
+            assert!(
+                issues.iter().any(|i| i.contains(kw.as_str())),
+                "伏笔章号自洽缺少「{kw}」类问题（{why}）：{issues:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn memory_infer_matches_the_shared_fixture() {
     let c = cases();
     let arr = c["memoryInfer"].as_array().expect("缺 memoryInfer");

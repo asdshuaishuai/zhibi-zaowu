@@ -26,7 +26,7 @@
 | 工具 | 提案 kind | 采纳后写入 |
 |---|---|---|
 | `propose_canon` | `canon` | `canon/*.md`（同题保护） |
-| `propose_clues` | `clues` | `clues.json`（同 id 合并） |
+| `propose_clues` | `clues` | `clues.json`（同 id 合并：状态可推进，作者字段只补空） |
 | `propose_relations` | `relations` | `relations.json` 区间 + `memory.facts` |
 | `propose_character` | `character` | `characters.json`（只补空）+ `memory.aliases` |
 | `propose_aliases` | `aliases` | `memory.aliases` |
@@ -37,7 +37,7 @@
 | `propose_deslop` | `deslop` | `prose.md` 逐处替换 |
 | `propose_memory` | `memoryPack` | `memory.facts` |
 | `propose_dossier` | `dossier` | `dossiers.json` + `memory.aliases` |
-| `propose_clue_fixes` | `clueFixes` | `clues.json` 状态/埋设章/动作日志 |
+| `propose_clue_fixes` | `clueFixes` | `clues.json` 状态/埋设章/收束章/动作日志（回收落 `resolvedChapter`，章号取 detail「第N章」） |
 | `propose_outline_updates` | `outlineUpdates` | `events.json` / `storylines.json` |
 | `propose_worldline` | —（沙盒直写） | `worldlines.json` 新线 |
 | `simulate_worldline` | —（沙盒直写） | 沙盒线 nodes/edges/diffs；α 拒绝 |
@@ -90,7 +90,7 @@
 | `storylines.json` | 故事线 |
 | `events.json` | 事件（`chapter`、`objectiveFact`、`happened`、`revealed`） |
 | `stages.json` | 阶段 |
-| `clues.json` | 伏笔（`plantedChapter`、`status`、`actionLog`） |
+| `clues.json` | 伏笔（`plantedChapter`、`lastActionChapter`、`resolvedChapter`、`status`、`actionLog`） |
 | `characters.json` | 人物档案（`lockedFields`、`arc`、`coreStory`） |
 | `relations.json` | 关系区间（`fromChapter`/`toChapter`/`label`/`publicToReader`/`directed`） |
 | `memory.json` | `aliases`（画布人物源）+ `facts`（总览维兼容） |

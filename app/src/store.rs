@@ -281,6 +281,8 @@ pub fn list_projects() -> Vec<ProjectRef> {
     out
 }
 
+/// 书架卡上的「章数 / 总字数」：章数只算**成稿**（有正文），与章节页同口径。
+/// 旧实现把空章目录也算进去——建了目录没落笔的书在书架上显示"已写 N 章"。
 fn count_chapters(dir: &Path) -> (usize, usize) {
     let mut chapters = 0usize;
     let mut words = 0usize;
@@ -289,8 +291,11 @@ fn count_chapters(dir: &Path) -> (usize, usize) {
         for e in entries.filter_map(|e| e.ok()) {
             let prose = e.path().join("prose.md");
             if let Ok(text) = std::fs::read_to_string(&prose) {
-                chapters += 1;
-                words += chinese_count(&text);
+                let n = chinese_count(&text);
+                if !text.trim().is_empty() {
+                    chapters += 1;
+                }
+                words += n;
             }
         }
     }
@@ -1176,6 +1181,187 @@ mod tests {
     }
 
     #[test]
+    fn today_words_only_counts_today() {
+        let (home, _guard) = use_home("today-words");
+        let dir = create_project("今日口径").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        // 只有旧日期的记录：封笔多日后打开书，"今日"不能把上周的净增显示成今天的
+        let old = shift_date_key(&today_key(), -3).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            serde_json::to_string(&serde_json::json!({
+                "title": "今日口径",
+                "dailyWords": { old.clone(): 2800 }
+            })).unwrap(),
+        ).unwrap();
+        assert_eq!(h.today_words(), 0, "旧记录不是今日字数");
+        h.save_prose(1, "今天写了五个字").unwrap();
+        assert_eq!(h.today_words(), 7, "今日键 = 今天的净增");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn recent_daily_avg_uses_calendar_window() {
+        // 近 14 个自然日，分母固定 14：歇笔的日子按 0 计。
+        // 旧口径拿"记录条数"当分母——歇笔一个月再写三天，日均虚高数倍，
+        // 预计完本日跟着假乐观。
+        let today = "2026-11-22";
+        let daily = vec![
+            ("2026-10-01".to_string(), 3000), // 窗外：不算
+            ("2026-11-10".to_string(), 1400),
+            ("2026-11-12".to_string(), 1400),
+            ("2026-11-22".to_string(), 1400),
+        ];
+        assert_eq!(recent_daily_avg_from(&daily, today), 300, "4200/14，不是 4200/3");
+        assert_eq!(recent_daily_avg_from(&[], today), 0);
+        // 窗口边界：today-13 当天算，前一天不算
+        let edge = vec![
+            (shift_date_key(today, -13).unwrap(), 1400),
+            (shift_date_key(today, -14).unwrap(), 9999),
+        ];
+        assert_eq!(recent_daily_avg_from(&edge, today), 100);
+        // 跨月窗口：11-03 的前 13 天落在 10 月
+        assert_eq!(shift_date_key("2026-11-03", -13).unwrap(), "2026-10-21");
+        assert_eq!(shift_date_key("2026-03-01", -1).unwrap(), "2026-02-28");
+    }
+
+    #[test]
+    fn blank_roster_normalizes_aliases() {
+        // 账本主语是别名（砚哥）时，本人（沈砚）不该被误报成"账本空白"。
+        let facts = vec![serde_json::json!({
+            "id": "m1", "subject": "砚哥", "predicate": "获得", "object": "断刀", "fromChapter": 3
+        })];
+        let aliases = vec![serde_json::json!({"canonicalName": "沈砚", "aliases": ["砚哥"]})];
+        let roster = vec!["沈砚".to_string(), "顾青".to_string()];
+        let blank = blank_roster_names(&roster, &facts, &aliases, 10);
+        assert_eq!(blank, vec!["顾青".to_string()], "别名记过事实的人不算空白");
+        // 未来章的事实不算"已记过"：与驾驶舱 last_fact 的 ch<=written_max 同口径
+        let future = vec![serde_json::json!({
+            "id": "m2", "subject": "顾青", "predicate": "获得", "object": "灯契", "fromChapter": 99
+        })];
+        let blank2 = blank_roster_names(&roster, &future, &[], 10);
+        assert_eq!(blank2, vec!["沈砚".to_string(), "顾青".to_string()]);
+    }
+
+    #[test]
+    fn clue_fixes_resolve_at_the_stated_chapter() {
+        // 「回收 第3章兑现」在写到第 9 章的书里：收束章与动作章都必须是 3，
+        // 不是最新成稿章 9。旧实现一律记 9——静默/逾期统计从此失真，
+        // 而且只改 status 不落 resolvedChapter，章号自洽校验无从查起。
+        let (home, _guard) = use_home("clue-resolve");
+        let dir = create_project("回收章号").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        h.save_prose(9, "九章正文").unwrap();
+        std::fs::write(dir.join("clues.json"), serde_json::to_string(&serde_json::json!([
+            { "id": "F01", "title": "虎符", "status": "推进中", "plantedChapter": 1, "lastActionChapter": 7 }
+        ])).unwrap()).unwrap();
+        h.apply_payload(&serde_json::json!({
+            "kind": "clueFixes",
+            "fixes": [{ "clueID": "F01", "kind": "回收", "detail": "第3章兑现" }]
+        })).unwrap();
+        let c = &h.clues_full()[0];
+        assert_eq!(c["status"], serde_json::json!("已兑现"));
+        assert_eq!(c["resolvedChapter"], serde_json::json!(3), "收束章取 detail 里的第3章");
+        assert_eq!(c["lastActionChapter"], serde_json::json!(3), "收了就不该再推进：7 夹回 3");
+        assert_eq!(c["actionLog"][0]["at"], serde_json::json!(3));
+        // 回收后的台账必须过章号自洽校验（写路径契约）
+        let raw = std::fs::read_to_string(dir.join("clues.json")).unwrap();
+        assert!(crate::schema::validate_text("clues.json", &raw).is_ok());
+        // 旧书坏账（lastAction 晚于收束章）走回收也能修好，而不是永远写不进
+        std::fs::write(dir.join("clues.json"), serde_json::to_string(&serde_json::json!([
+            { "id": "F02", "title": "旧坏账", "status": "推进中", "plantedChapter": 2, "lastActionChapter": 8 }
+        ])).unwrap()).unwrap();
+        h.apply_payload(&serde_json::json!({
+            "kind": "clueFixes",
+            "fixes": [{ "clueID": "F02", "kind": "回收", "detail": "第4章收束" }]
+        })).unwrap();
+        let c2 = &h.clues_full()[0];
+        assert_eq!(c2["resolvedChapter"], serde_json::json!(4));
+        assert_eq!(c2["lastActionChapter"], serde_json::json!(4));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clue_nudge_keeps_silence_and_can_be_undone() {
+        let (home, _guard) = use_home("clue-nudge");
+        let dir = create_project("埋点微调").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        h.save_prose(20, "二十章正文").unwrap();
+        std::fs::write(dir.join("clues.json"), serde_json::to_string(&serde_json::json!([
+            { "id": "F01", "title": "虎符", "status": "埋下", "plantedChapter": 5, "lastActionChapter": 5 },
+            { "id": "F02", "title": "已收", "status": "已兑现", "plantedChapter": 1, "lastActionChapter": 3, "resolvedChapter": 3 }
+        ])).unwrap()).unwrap();
+        let silence_before = clue_silence(&h.clues_full()[0], h.progress_chapter()).unwrap();
+        h.nudge_clue_planted("F01").unwrap();
+        let c = &h.clues_full()[0];
+        assert_eq!(c["plantedChapter"], serde_json::json!(6));
+        assert_eq!(c["lastActionChapter"], serde_json::json!(5), "动作章不回填——静默照算");
+        let silence_after = clue_silence(c, h.progress_chapter()).unwrap();
+        assert_eq!(silence_after, silence_before, "改埋点不能把静默计数清零");
+        // 已收束的伏笔不许推埋点（章号自洽：先埋后收）
+        assert!(h.nudge_clue_planted("F02").is_err());
+        // 改动记录可撤销
+        let journal = crate::journal::Journal::new(&dir);
+        let change = journal.all().into_iter().find(|c| c.path == "clues.json").expect("nudge 要进改动记录");
+        let outcome = journal.undo(&dir, &change.id);
+        assert!(matches!(outcome, Ok(crate::journal::UndoOutcome::Restored)), "undo 结果：{outcome:?}");
+        assert_eq!(h.clues_full()[0]["plantedChapter"], serde_json::json!(5));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clue_merge_advances_status_but_not_author_fields() {
+        // 同 id 合并：status 是台账生命周期，AI 盘点出「已兑现」要能推进；
+        // 作者维护的标题/详情仍只补空不覆盖。
+        let (home, _guard) = use_home("clue-merge");
+        let dir = create_project("合并状态").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        std::fs::write(dir.join("clues.json"), serde_json::to_string(&serde_json::json!([
+            { "id": "F01", "title": "作者起的名字", "status": "推进中", "plantedChapter": 2, "lastActionChapter": 2 }
+        ])).unwrap()).unwrap();
+        h.apply_payload(&serde_json::json!({
+            "kind": "clues",
+            "clues": [{ "id": "F01", "title": "AI 想改名", "status": "已兑现", "resolvedChapter": 6, "lastActionChapter": 6 }]
+        })).unwrap();
+        let c = &h.clues_full()[0];
+        assert_eq!(c["status"], serde_json::json!("已兑现"), "状态要能推进，否则收了的伏笔一直算静默");
+        assert_eq!(c["title"], serde_json::json!("作者起的名字"), "作者维护字段不被覆盖");
+        assert_eq!(c["resolvedChapter"], serde_json::json!(6), "缺失字段补进来");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ledger_update_rejects_contradictory_clues() {
+        // 作者手改也是写路径：章号矛盾在落盘前被拦，台账保持原样。
+        let (home, _guard) = use_home("ledger-guard");
+        let dir = create_project("手改校验").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        std::fs::write(dir.join("clues.json"), serde_json::to_string(&serde_json::json!([
+            { "id": "F01", "title": "虎符", "status": "已兑现", "plantedChapter": 3, "lastActionChapter": 5, "resolvedChapter": 5 }
+        ])).unwrap()).unwrap();
+        let err = h.ledger_update(Ledger::Clues, "F01", serde_json::json!({ "lastActionChapter": 9 }), "手改").unwrap_err();
+        assert!(err.contains("不该再推进"), "要指出是哪一种矛盾：{err}");
+        assert_eq!(h.clues_full()[0]["lastActionChapter"], serde_json::json!(5), "拒绝后一条都没改");
+        // 合法的手改照常放行
+        h.ledger_update(Ledger::Clues, "F01", serde_json::json!({ "detail": "补一句说明" }), "手改").unwrap();
+        assert_eq!(h.clues_full()[0]["detail"], serde_json::json!("补一句说明"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn shelf_chapter_count_only_counts_written() {
+        let (home, _guard) = use_home("shelf-count");
+        let dir = create_project("书架章数").unwrap();
+        let h = ProjectHandle::open(&dir).unwrap();
+        h.save_prose(1, "一章正文").unwrap();
+        h.ensure_chapter(2).unwrap(); // 空章目录：建了没写
+        let list = list_projects();
+        let card = list.iter().find(|p| p.title == "书架章数").unwrap();
+        assert_eq!(card.chapters, 1, "空章目录不算成稿——书架不能显示'已写 2 章'");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn director_sovereign_edits() {
         let (home, _guard) = use_home("director");
         let dir = create_project("导演测试").unwrap();
@@ -1270,7 +1456,9 @@ mod tests {
             .unwrap();
 
         let err = handle.accept_proposal(&pid).unwrap_err();
-        assert!(err.contains("采纳被拒"), "{err}");
+        // 章号矛盾/类型错在落盘前就被写路径拦下（比落盘后回滚更早一步），
+        // 无论哪条路：台账不留半条、提案保持待审。
+        assert!(err.contains("写不进") || err.contains("采纳被拒"), "{err}");
         assert!(err.contains("plantedChapter"), "要指出坏在哪：{err}");
 
         // 台账回到采纳前：一条都没多
@@ -2476,7 +2664,10 @@ impl ProjectHandle {
                         let existing = &mut clues[pos];
                         if let Some(obj) = existing.as_object_mut() {
                             for (k, v) in c.as_object().into_iter().flatten() {
-                                if k != "id" && k != "status" && !obj.contains_key(k) {
+                                // status 是例外：作者维护的是字段内容，而状态是台账的
+                                // 生命周期——AI 盘点出「已兑现」必须能推进状态，
+                                // 否则静默统计会把收了的伏笔一直算成在养。
+                                if k != "id" && (k == "status" || !obj.contains_key(k)) {
                                     obj.insert(k.clone(), v.clone());
                                 }
                             }
@@ -2496,9 +2687,7 @@ impl ProjectHandle {
                 }
                 if applied > 0 {
                     self.snapshot_ledger_files(&["clues.json"])?;
-                    self.save_clues(&clues)?;
-                } else {
-                    self.save_clues(&clues)?;
+                    self.save_clues_checked(&clues)?;
                 }
             }
             "canonRevise" => {
@@ -3048,8 +3237,9 @@ impl ProjectHandle {
             "clueFixes" => {
                 // 埋点修复动作落台账（只动 clues.json 与动作日志，不动正文）
                 let fixes = payload_array(payload, &["fixes", "clueFixes"]); // 旧版键 + _0 包裹都认
-                // 动作发生章 = 最近成稿章（有正文的最大章），与 TS writtenChapters 口径一致；
-                // 旧实现取最大章目录，空章目录会把动作章推高。
+                // 动作发生章的兜底 = 最近成稿章（有正文的最大章），与 TS writtenChapters
+                // 口径一致；旧实现取最大章目录，空章目录会把动作章推高。
+                // 具体每条动作的章号在下面按 显式字段 > detail > 兜底 解析。
                 let latest = self.last_written_chapter();
                 let mut clues = self.read_array_checked("clues.json")?;
                 for fx in fixes {
@@ -3087,11 +3277,30 @@ impl ProjectHandle {
                         skipped.push(format!("{cid} {k} 缺目标章号（detail 写「第N章」或传 plantedChapter）"));
                         continue;
                     }
+                    // 动作发生章：显式字段 > detail 里的「第N章」> 最近成稿章。
+                    // 旧实现一律取最新成稿章——「回收 第54章兑现」写在第 118 章
+                    // 的书里会被记成第 118 章的动作，静默/逾期统计从此失真。
+                    let action_chapter = explicit
+                        .or_else(|| chapter_from_detail(detail))
+                        .unwrap_or(latest);
                     let c = &mut clues[pos];
                     if let Some(obj) = c.as_object_mut() {
                         if let Some(st) = new_status { obj.insert("status".into(), serde_json::json!(st)); }
                         if let Some(ch) = target_chapter { obj.insert("plantedChapter".into(), serde_json::json!(ch)); }
-                        obj.insert("lastActionChapter".into(), serde_json::json!(latest));
+                        let planted_now = obj.get("plantedChapter").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        if matches!(k, "回收" | "已回收") {
+                            // 回收必须落 resolvedChapter：只改 status 会留下
+                            // 「已兑现却没有收束章」的账，章号自洽校验无从查起。
+                            let resolved = action_chapter.max(planted_now);
+                            obj.insert("resolvedChapter".into(), serde_json::json!(resolved));
+                            // 收了就不该再推进：lastAction 夹回收束章，
+                            // 否则旧书里更晚的动作章会让这条伏笔永远写不进。
+                            let last = obj.get("lastActionChapter").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            obj.insert("lastActionChapter".into(), serde_json::json!(last.min(resolved).max(planted_now)));
+                        } else {
+                            // 改期把埋点挪到动作章之后时，动作章跟着埋点走（先埋后动）
+                            obj.insert("lastActionChapter".into(), serde_json::json!(action_chapter.max(planted_now)));
+                        }
                         // 「校正原文」= 修正台账里记的原文/说明：detail 即更正后的文本
                         let before_detail = obj.get("detail").cloned();
                         if k == "校正原文" && !detail.trim().is_empty() {
@@ -3100,7 +3309,7 @@ impl ProjectHandle {
                         let mut log = obj.get("actionLog").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                         // 正文改写必须走 deslop/作者亲笔；本通道只修台账
                         log.push(serde_json::json!({
-                            "at": latest,
+                            "at": action_chapter,
                             "kind": k,
                             "detail": detail,
                             "beforeDetail": before_detail,
@@ -3112,7 +3321,7 @@ impl ProjectHandle {
                 }
                 if applied == 0 { return Err(format!("没有可应用的修复：{}", skipped.join("、"))); }
                 self.snapshot_ledger_files(&["clues.json"])?;
-                self.save_array("clues.json", &clues)?;
+                self.save_clues_checked(&clues)?;
             }
             "memo" | "storylines" | "outlineEvents" => {
                 // 无工具产生这些 kind（历史兼容名）：如实报告，提案保持待审
@@ -3239,7 +3448,12 @@ impl ProjectHandle {
             .unwrap_or_default()
     }
 
-    fn save_clues(&self, clues: &[serde_json::Value]) -> Result<(), String> {
+    /// 写路径专用：落盘前先过结构契约（章号自洽等）。
+    /// 读路径不校验（旧书照常打开），写路径必须拦——否则坏账会被固化下去。
+    fn save_clues_checked(&self, clues: &[serde_json::Value]) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(clues).map_err(|e| e.to_string())?;
+        crate::schema::validate_text("clues.json", &text)
+            .map_err(|issues| format!("伏笔台账写不进：{}", issues.join("；")))?;
         self.save_array("clues.json", clues)
     }
 
@@ -3408,6 +3622,38 @@ fn iso_now() -> String {
 
 // ───────────────────── 台账读取（真实文件名：storylines/events/stages/memory/dossiers）─────────────────────
 
+/// 开书体检里「空白档案」的判据：有档案、但记忆账本里一条事实都没有的人。
+///
+/// 两边都要过别名归一：账本主语可能是别名（"砚哥"），档案也可能用别名建卡——
+/// 不归一就会把"其实记过事实的人"误报成空白。纯函数，驾驶舱与测试共用。
+pub(crate) fn blank_roster_names(
+    roster_names: &[String],
+    facts: &[serde_json::Value],
+    aliases: &[serde_json::Value],
+    written_max: u32,
+) -> Vec<String> {
+    let map = crate::memory::alias_map(aliases);
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in facts {
+        let s = crate::memory::normalize(
+            f.get("subject").and_then(|v| v.as_str()).unwrap_or(""),
+            &map,
+        );
+        let ch = f.get("fromChapter").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if !s.is_empty() && ch > 0 && ch <= written_max {
+            known.insert(s);
+        }
+    }
+    let mut blank: Vec<String> = roster_names
+        .iter()
+        .map(|n| crate::memory::normalize(n, &map))
+        .filter(|n| !n.is_empty() && !known.contains(n))
+        .collect();
+    blank.sort();
+    blank.dedup();
+    blank
+}
+
 /// 一条伏笔的「静默章数」：距它最后一次被推进，过了几章。
 ///
 /// 基准是**全书进度**（[`ProjectHandle::progress_chapter`]），不是当前视图窗口——
@@ -3415,6 +3661,8 @@ fn iso_now() -> String {
 ///
 /// `lastActionChapter` 缺省回落到埋设章：从没被养过的伏笔，静默从埋下那天算起，
 /// 而不是从第 0 章算起（否则第 90 章才埋的伏笔会被误报成静默 90 章）。
+/// 字段**显式存在**时以它为准（哪怕早于埋点——改埋点不该把静默计数清零）；
+/// 只有缺失/null 才回落。
 ///
 /// 只统计仍在"养"的伏笔（埋下 / 推进中）；已兑现的不算静默。
 pub fn clue_silence(clue: &serde_json::Value, progress: u32) -> Option<u32> {
@@ -3428,7 +3676,7 @@ pub fn clue_silence(clue: &serde_json::Value, progress: u32) -> Option<u32> {
         .and_then(|v| v.as_u64())
         .map(|n| n as u32)
         .unwrap_or(planted);
-    Some(progress.saturating_sub(last.max(planted)))
+    Some(progress.saturating_sub(last))
 }
 
 impl ProjectHandle {
@@ -3493,9 +3741,38 @@ impl ProjectHandle {
         obj.insert("plantedChapter".into(), serde_json::json!(chapter));
         obj.insert("lastActionChapter".into(), serde_json::json!(chapter));
         let label = obj.get("title").and_then(|t| t.as_str()).unwrap_or(clue_id).chars().take(12).collect();
-        self.save_array("clues.json", &clues)?;
+        self.save_clues_checked(&clues)?;
         Ok(label)
     }
+    /// 作者亲笔把埋设章推后一章（伏笔页「埋N →」）。
+    ///
+    /// 与排期板拖拽改期不同：这里**只动 plantedChapter**，lastActionChapter
+    /// 原样保留——回填/夹紧都会把静默计数清零，等于用一次改期把"该收的伏笔"
+    /// 提醒抹掉。静默口径（clue_silence）显式字段以 lastAction 为准，不受埋点影响。
+    /// 已收束的伏笔不动：改埋点不该复活一条收了的线（章号自洽契约）。
+    pub fn nudge_clue_planted(&self, clue_id: &str) -> Result<String, String> {
+        let mut clues = self.read_array_checked("clues.json")?;
+        let before = serde_json::to_string(&clues).unwrap_or_default();
+        let idx = clues
+            .iter()
+            .position(|x| x.get("id").and_then(|i| i.as_str()) == Some(clue_id))
+            .ok_or_else(|| format!("伏笔 {clue_id} 不存在"))?;
+        let status = clues[idx].get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if clues[idx].get("resolvedChapter").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+            || status == "已兑现"
+        {
+            return Err(format!("伏笔 {clue_id} 已收束，改埋点请先在台账里撤销收束"));
+        }
+        let obj = clues[idx].as_object_mut().ok_or("伏笔条目格式异常")?;
+        let planted = obj.get("plantedChapter").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        obj.insert("plantedChapter".into(), serde_json::json!(planted + 1));
+        let label = obj.get("title").and_then(|t| t.as_str()).unwrap_or(clue_id).chars().take(12).collect();
+        self.save_clues_checked(&clues)?;
+        let after = serde_json::to_string(&clues).unwrap_or_default();
+        self.log_ledger(Ledger::Clues, &before, &after, &format!("伏笔 {clue_id} 埋设章 +1"));
+        Ok(label)
+    }
+
     /// 记忆账本的两块（事实 + 别名）。**一次读盘**返回两者。
     ///
     /// 为什么要合成一个：`memory_facts()` 与 `aliases()` 曾各读一遍 `memory.json`
@@ -3798,6 +4075,26 @@ impl ProjectHandle {
 
     pub fn next_chapter_number(&self) -> u32 {
         self.chapters().last().map(|c| c.n + 1).unwrap_or(1)
+    }
+
+    /// 今日字数：**只认今天的键**。`.last()` 取的是"最后一个有记录的日子"——
+    /// 封笔一周后打开书，驾驶舱会把一周前的净增显示成"今日 +2800 字"。
+    pub fn today_words(&self) -> usize {
+        let today = today_key();
+        self.daily_words()
+            .iter()
+            .find(|(k, _)| k == &today)
+            .map(|(_, w)| *w)
+            .unwrap_or(0)
+    }
+
+    /// 近 14 个自然日的日均净增字数。分母固定 14，**没写的日子按 0 计**。
+    ///
+    /// 旧口径是"最后 14 条记录之和 ÷ min(记录数,14)"：歇笔一个月再写三天，
+    /// 三条记录就被当成"近 14 天"，日均虚高数倍，预计完本日跟着假乐观。
+    /// 日期键是 YYYY-MM-DD（today_key），字典序即时间序，可直接比大小。
+    pub fn recent_daily_avg(&self) -> usize {
+        recent_daily_avg_from(&self.daily_words(), &today_key())
     }
 
     pub fn daily_words(&self) -> Vec<(String, usize)> {
@@ -4538,6 +4835,42 @@ fn uuid_like() -> String {
 
 /// 今日键（yyyy-MM-dd，东八区）。标准库无本地时区 API；产品面向中文作者，
 /// 固定 +8h 偏移，避免 UTC 日期在晚上 8 点后把「今日字数」记到明天。
+/// 近 14 个自然日的日均净增（纯函数，供驾驶舱与测试共用）。
+/// `today` 传 YYYY-MM-DD；窗口 = [today-13, today]，没记录的日子按 0 计，
+/// 分母固定 14。记录稀疏时不能拿"记录条数"当分母——那会把歇笔的日子抹掉。
+pub(crate) fn recent_daily_avg_from(daily: &[(String, usize)], today: &str) -> usize {
+    let Some(cutoff) = shift_date_key(today, -13) else {
+        return 0;
+    };
+    daily
+        .iter()
+        .filter(|(k, _)| k.as_str() >= cutoff.as_str() && k.as_str() <= today)
+        .map(|(_, w)| *w)
+        .sum::<usize>()
+        / 14
+}
+
+/// YYYY-MM-DD 键平移 n 天（n 可为负）。解析失败返回 None。
+fn shift_date_key(key: &str, n: i64) -> Option<String> {
+    let mut parts = key.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // civil_from_days 的逆变换（Howard Hinnant 算法）
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468 + n;
+    let (y2, m2, d2) = civil_from_days(days);
+    Some(format!("{y2:04}-{m2:02}-{d2:02}"))
+}
+
 fn today_key() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4833,6 +5166,9 @@ impl ProjectHandle {
         obj.entry("id".to_string()).or_insert(serde_json::json!(id));
         let final_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
         list.push(item);
+        let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+        crate::schema::validate_text(which.file(), &text)
+            .map_err(|issues| format!("{}写不进：{}", which.label(), issues.join("；")))?;
         self.save_array(which.file(), &list)?;
         let after = serde_json::to_string(&list).unwrap_or_default();
         self.log_ledger(which, &before, &after, note);
@@ -4840,6 +5176,9 @@ impl ProjectHandle {
     }
 
     /// 改一条：把 `patch` 里的字段并进去（不整体替换，避免丢掉未在表单上的字段）。
+    ///
+    /// 合并后的整份台账先过结构契约再落盘：作者手改也是写路径，
+    /// 章号矛盾（先收后埋/收了还推进）在这一步被拦下，而不是固化进台账。
     pub fn ledger_update(
         &self,
         which: Ledger,
@@ -4862,6 +5201,9 @@ impl ProjectHandle {
                 dst.insert(k.clone(), v.clone());
             }
         }
+        let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+        crate::schema::validate_text(which.file(), &text)
+            .map_err(|issues| format!("{}写不进：{}", which.label(), issues.join("；")))?;
         self.save_array(which.file(), &list)?;
         let after = serde_json::to_string(&list).unwrap_or_default();
         self.log_ledger(which, &before, &after, note);
@@ -4884,15 +5226,30 @@ impl ProjectHandle {
     }
 
     /// 台账写入统一记日志。日志失败不阻断——台账已经安全落盘了。
+    ///
+    /// 入参是 Value 的序列化结果（格式不限）；这里**重新按盘上格式序列化**：
+    /// save_array 写的是 pretty，而撤销靠 after_hash 比对当前文件内容——
+    /// 日志里存 compact 会让哈希永远对不上，每次撤销都误报"作者之后改过"。
     fn log_ledger(&self, which: Ledger, before: &str, after: &str, note: &str) {
+        if before == after {
+            return;
+        }
+        let canonical = |s: &str| -> String {
+            serde_json::from_str::<serde_json::Value>(s)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| s.to_string())
+        };
+        let before = canonical(before);
+        let after = canonical(after);
         if before == after {
             return;
         }
         let _ = crate::journal::Journal::new(&self.root).record(
             &self.root,
             which.file(),
-            before,
-            after,
+            &before,
+            &after,
             &crate::journal::Actor::Author,
             "edit",
             &format!("b{}", crate::journal::now_millis()),
